@@ -8,8 +8,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-DEFAULT_AMPLITUDE_FACTOR = 4.0
-
+DEFAULT_AMPLITUDE_FACTOR = 5.0
 
 def detect_voice_windows(
     samples: np.ndarray,
