@@ -1,40 +1,33 @@
+import io
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
+import tempfile
 
 import matplotlib
 matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QBuffer, QIODevice, Qt, QUrl
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDial,
     QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QListWidget,
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 import soundfile as sf
-
-
-@dataclass
-class ClipWindow:
-    start_sample: int
-    stop_sample: int
-
-    @property
-    def start_sec(self) -> float:
-        return 0.0  # populated in UI using sample rate
 
 
 def detect_voice_windows(
@@ -54,7 +47,6 @@ def detect_voice_windows(
     if samples.size == 0 or sample_rate <= 0:
         return [], 0.0, 0.0
 
-    # Mix to mono for detection
     mono = samples.mean(axis=1) if samples.ndim > 1 else samples
     mono = mono.astype(np.float64)
 
@@ -72,7 +64,6 @@ def detect_voice_windows(
         rms = np.sqrt(np.mean(frames**2, axis=1) + 1e-12)
         frame_centers = np.arange(num_frames) * hop_len + frame_len // 2
 
-    # Estimate background noise floor from quietest frames
     active_rms = rms[rms > 1e-7]
     if active_rms.size == 0:
         return [], 0.0, 0.0
@@ -82,7 +73,6 @@ def detect_voice_windows(
 
     above = rms > threshold_rms
 
-    # Apply hangover (keep window open while voice is only briefly quiet)
     hangover_frames = int(round(hangover_ms / hop_ms))
     sustained = np.zeros_like(above)
     hold_left = 0
@@ -96,7 +86,6 @@ def detect_voice_windows(
         else:
             sustained[i] = False
 
-    # Extract contiguous active frame runs
     min_frames = max(1, int(round(min_speech_ms / hop_ms)))
     windows: list[tuple[int, int]] = []
     in_seg = False
@@ -118,7 +107,6 @@ def detect_voice_windows(
         e_idx = len(mono)
         windows.append((s_idx, e_idx))
 
-    # Merge overlapping or touching sample windows
     merged: list[tuple[int, int]] = []
     for s_idx, e_idx in windows:
         if merged and s_idx <= merged[-1][1]:
@@ -130,12 +118,26 @@ def detect_voice_windows(
 
 
 class WaveformCanvas(FigureCanvasQTAgg):
-    def __init__(self, parent=None):
+    def __init__(self, on_window_clicked, parent=None):
+        self.on_window_clicked = on_window_clicked
         self.fig = Figure(figsize=(9, 4), dpi=100)
         self.ax = self.fig.add_subplot(111)
         self.fig.subplots_adjust(left=0.07, right=0.98, top=0.90, bottom=0.14)
         super().__init__(self.fig)
         self.setParent(parent)
+
+        self._sample_rate = 0
+        self._windows: list[tuple[int, int]] = []
+        self.mpl_connect("button_press_event", self._on_click)
+
+    def _on_click(self, event):
+        if event.inaxes != self.ax or event.xdata is None or self._sample_rate <= 0:
+            return
+        click_sample = int(round(event.xdata * self._sample_rate))
+        for idx, (s_idx, e_idx) in enumerate(self._windows):
+            if s_idx <= click_sample <= e_idx:
+                self.on_window_clicked(idx)
+                return
 
     def plot_waveform(
         self,
@@ -143,8 +145,12 @@ class WaveformCanvas(FigureCanvasQTAgg):
         sample_rate: int,
         windows: list[tuple[int, int]],
         threshold_rms: float = 0.0,
+        selected_idx: int | None = None,
     ):
+        self._sample_rate = sample_rate
+        self._windows = windows
         self.ax.clear()
+
         if samples is None or samples.size == 0 or sample_rate <= 0:
             self.ax.set_title("Load an audio file to inspect waveform and clip windows")
             self.ax.set_xlabel("Time (s)")
@@ -157,7 +163,6 @@ class WaveformCanvas(FigureCanvasQTAgg):
         n_samples = len(mono)
         duration = n_samples / sample_rate
 
-        # Downsample display envelope if very long so plotting stays snappy
         max_pts = 12000
         if n_samples > max_pts:
             step = max(1, n_samples // max_pts)
@@ -165,30 +170,34 @@ class WaveformCanvas(FigureCanvasQTAgg):
             mins = trimmed.min(axis=1)
             maxs = trimmed.max(axis=1)
             t_env = np.linspace(0, duration, len(mins))
-            self.ax.fill_between(t_env, mins, maxs, color="#5c7cfa", alpha=0.75, linewidth=0.4, label="Waveform")
+            self.ax.fill_between(
+                t_env, mins, maxs, color="#5c7cfa", alpha=0.75, linewidth=0.4, label="Waveform"
+            )
         else:
             t_vec = np.linspace(0, duration, n_samples)
             self.ax.plot(t_vec, mono, color="#5c7cfa", linewidth=0.6, alpha=0.85, label="Waveform")
 
-        # Draw threshold reference lines
         if threshold_rms > 0:
-            self.ax.axhline(threshold_rms, color="#f59f00", linestyle="--", linewidth=1.0, alpha=0.8, label="Threshold")
+            self.ax.axhline(
+                threshold_rms, color="#f59f00", linestyle="--", linewidth=1.0, alpha=0.8, label="Threshold"
+            )
             self.ax.axhline(-threshold_rms, color="#f59f00", linestyle="--", linewidth=1.0, alpha=0.8)
 
-        # Draw start (blue) and stop (red) markers + shaded windows
         added_start_label = False
         added_stop_label = False
         added_win_label = False
+        y_top = self.ax.get_ylim()[1] if self.ax.get_ylim()[1] != 0 else 0.8
 
-        for idx, (s_idx, e_idx) in enumerate(windows, start=1):
+        for idx, (s_idx, e_idx) in enumerate(windows):
             t_start = s_idx / sample_rate
             t_stop = e_idx / sample_rate
+            is_selected = selected_idx == idx
 
             self.ax.axvspan(
                 t_start,
                 t_stop,
-                color="#74c0fc",
-                alpha=0.18,
+                color="#40c057" if is_selected else "#74c0fc",
+                alpha=0.32 if is_selected else 0.18,
                 label="Clip Window" if not added_win_label else None,
             )
             added_win_label = True
@@ -197,7 +206,7 @@ class WaveformCanvas(FigureCanvasQTAgg):
                 t_start,
                 color="blue",
                 linestyle="-",
-                linewidth=1.4,
+                linewidth=1.8 if is_selected else 1.3,
                 label="Start" if not added_start_label else None,
             )
             added_start_label = True
@@ -206,23 +215,25 @@ class WaveformCanvas(FigureCanvasQTAgg):
                 t_stop,
                 color="red",
                 linestyle="-",
-                linewidth=1.4,
+                linewidth=1.8 if is_selected else 1.3,
                 label="Stop" if not added_stop_label else None,
             )
             added_stop_label = True
 
             self.ax.text(
                 t_start,
-                self.ax.get_ylim()[1] if self.ax.get_ylim()[1] != 0 else 0.8,
-                f" #{idx}",
-                color="blue",
+                y_top,
+                f" #{idx + 1}",
+                color="#1971c2" if not is_selected else "#2b8a3e",
                 fontsize=8,
                 fontweight="bold",
                 va="top",
             )
 
         self.ax.set_xlim(0, duration)
-        self.ax.set_title(f"Windows Detected: {len(windows)}  |  Duration: {duration:.2f}s")
+        self.ax.set_title(
+            f"Windows Detected: {len(windows)}  |  Duration: {duration:.2f}s  |  Click a window to play"
+        )
         self.ax.set_xlabel("Time (s)")
         self.ax.set_ylabel("Amplitude")
         self.ax.grid(True, alpha=0.25)
@@ -234,12 +245,21 @@ class AudioClipperWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Voice-Triggered Audio Clipper (PySide6)")
-        self.resize(1050, 680)
+        self.resize(1120, 700)
 
         self.audio_path: str | None = None
         self.samples: np.ndarray | None = None
         self.sample_rate: int = 0
         self.windows: list[tuple[int, int]] = []
+        self.selected_idx: int | None = None
+
+        # Audio playback setup
+        self.player = QMediaPlayer(self)
+        self.audio_output = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio_output)
+        self.audio_output.setVolume(1.0)
+        self._wav_buffer: QBuffer | None = None
+        self._wav_bytes: io.BytesIO | None = None
 
         self._build_ui()
 
@@ -248,12 +268,16 @@ class AudioClipperWindow(QMainWindow):
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
 
-        # Top bar: Load & Export
+        # Top bar: Load, Stop Playback, Export
         top_bar = QHBoxLayout()
         self.btn_load = QPushButton("Open Audio File...")
         self.btn_load.clicked.connect(self.load_audio)
         self.lbl_file = QLabel("No file loaded")
         self.lbl_file.setStyleSheet("color: #555;")
+
+        self.btn_stop_play = QPushButton("Stop Playback")
+        self.btn_stop_play.setEnabled(False)
+        self.btn_stop_play.clicked.connect(self.stop_playback)
 
         self.btn_export = QPushButton("Export All Windows")
         self.btn_export.setEnabled(False)
@@ -261,30 +285,39 @@ class AudioClipperWindow(QMainWindow):
 
         top_bar.addWidget(self.btn_load)
         top_bar.addWidget(self.lbl_file, stretch=1)
+        top_bar.addWidget(self.btn_stop_play)
         top_bar.addWidget(self.btn_export)
         main_layout.addLayout(top_bar)
 
-        # Waveform plot
-        self.canvas = WaveformCanvas(self)
+        # Middle area: Waveform + Clickable Clip List
+        middle_layout = QHBoxLayout()
+        self.canvas = WaveformCanvas(on_window_clicked=self.select_and_play_window, parent=self)
         self.canvas.plot_waveform(None, 0, [])
-        main_layout.addWidget(self.canvas, stretch=1)
+        middle_layout.addWidget(self.canvas, stretch=4)
 
-        # Controls bar: Dial for temporal amplitude factor + tuning parameters
+        list_panel = QVBoxLayout()
+        list_header = QLabel("Clip Windows (Click to Play)")
+        list_header.setStyleSheet("font-weight: bold;")
+        self.win_list = QListWidget()
+        self.win_list.itemClicked.connect(self._on_list_item_clicked)
+        list_panel.addWidget(list_header)
+        list_panel.addWidget(self.win_list, stretch=1)
+        middle_layout.addLayout(list_panel, stretch=1)
+
+        main_layout.addLayout(middle_layout, stretch=1)
+
+        # Bottom controls bar: Dial for temporal amplitude factor + tuning parameters
         controls_layout = QHBoxLayout()
 
-        # Dial group
         dial_box = QVBoxLayout()
         dial_label = QLabel("Temporal Amplitude Factor")
         dial_label.setAlignment(Qt.AlignCenter)
         dial_label.setStyleSheet("font-weight: bold;")
 
-        # Dial maps 10..100 -> 1.0x..10.0x (step 0.1)
-        self.dial = QSlider if False else None
-        from PySide6.QtWidgets import QDial
         self.dial = QDial()
         self.dial.setMinimum(10)
         self.dial.setMaximum(100)
-        self.dial.setValue(25)  # 2.5x default
+        self.dial.setValue(25)
         self.dial.setNotchesVisible(True)
         self.dial.setFixedSize(95, 95)
         self.dial.valueChanged.connect(self.on_dial_changed)
@@ -301,7 +334,6 @@ class AudioClipperWindow(QMainWindow):
         dial_box.addWidget(self.spin_factor, alignment=Qt.AlignHCenter)
         controls_layout.addLayout(dial_box)
 
-        # Secondary parameters
         params_box = QVBoxLayout()
 
         row1 = QHBoxLayout()
@@ -337,6 +369,68 @@ class AudioClipperWindow(QMainWindow):
 
         main_layout.addLayout(controls_layout)
 
+    def _on_list_item_clicked(self, item):
+        idx = self.win_list.row(item)
+        if 0 <= idx < len(self.windows):
+            self.select_and_play_window(idx)
+
+    def select_and_play_window(self, idx: int):
+        if self.samples is None or self.sample_rate <= 0 or not (0 <= idx < len(self.windows)):
+            return
+
+        self.selected_idx = idx
+        self.win_list.blockSignals(True)
+        self.win_list.setCurrentRow(idx)
+        self.win_list.blockSignals(False)
+
+        s_idx, e_idx = self.windows[idx]
+        clip_data = self.samples[s_idx:e_idx]
+        if clip_data.size == 0:
+            return
+
+        # Encode clip slice into an in-memory WAV buffer for QMediaPlayer
+        self.stop_playback()
+        wav_io = io.BytesIO()
+        sf.write(wav_io, clip_data, self.sample_rate, format="WAV")
+        wav_io.seek(0)
+
+        self._wav_bytes = wav_io
+        self._wav_buffer = QBuffer(self)
+        self._wav_buffer.setData(wav_io.read())
+        self._wav_buffer.open(QIODevice.ReadOnly)
+
+        self.player.setSourceDevice(self._wav_buffer, QUrl())
+        self.player.play()
+        self.btn_stop_play.setEnabled(True)
+
+        t_start = s_idx / self.sample_rate
+        t_stop = e_idx / self.sample_rate
+        self.lbl_stats.setText(
+            f"Playing Window #{idx + 1} ({t_start:.2f}s - {t_stop:.2f}s)  |  Windows: {len(self.windows)}"
+        )
+
+        # Redraw highlight on waveform
+        _, _, threshold_rms = detect_voice_windows(
+            samples=self.samples,
+            sample_rate=self.sample_rate,
+            amplitude_factor=self.spin_factor.value(),
+            hangover_ms=float(self.spin_hangover.value()),
+            min_speech_ms=float(self.spin_min_dur.value()),
+        )
+        self.canvas.plot_waveform(
+            self.samples,
+            self.sample_rate,
+            self.windows,
+            threshold_rms=threshold_rms,
+            selected_idx=self.selected_idx,
+        )
+
+    def stop_playback(self):
+        self.player.stop()
+        if self._wav_buffer is not None and self._wav_buffer.isOpen():
+            self._wav_buffer.close()
+        self.btn_stop_play.setEnabled(False)
+
     def on_dial_changed(self, val: int):
         factor = val / 10.0
         self.spin_factor.blockSignals(True)
@@ -357,8 +451,6 @@ class AudioClipperWindow(QMainWindow):
             data, sr = sf.read(path, always_2d=False)
             return np.asarray(data, dtype=np.float32), int(sr)
         except Exception:
-            # Fallback via ffmpeg to temporary WAV for compressed formats like m4a/mp3
-            import tempfile
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 tmp_wav = tmp.name
             try:
@@ -390,6 +482,8 @@ class AudioClipperWindow(QMainWindow):
             QMessageBox.critical(self, "Error Loading Audio", f"Could not read audio file:\n{exc}")
             return
 
+        self.stop_playback()
+        self.selected_idx = None
         self.audio_path = path
         self.samples = samples
         self.sample_rate = sr
@@ -413,10 +507,26 @@ class AudioClipperWindow(QMainWindow):
             min_speech_ms=min_dur_ms,
         )
         self.windows = windows
+        if self.selected_idx is not None and self.selected_idx >= len(self.windows):
+            self.selected_idx = None
+
+        self.win_list.clear()
+        for i, (s_idx, e_idx) in enumerate(self.windows, start=1):
+            t_start = s_idx / self.sample_rate
+            t_stop = e_idx / self.sample_rate
+            dur = t_stop - t_start
+            self.win_list.addItem(f"Window #{i}: {t_start:.2f}s - {t_stop:.2f}s ({dur:.2f}s)")
+
         self.lbl_stats.setText(
             f"Noise RMS: {noise_rms:.5f}  |  Threshold: {threshold_rms:.5f}  |  Windows: {len(windows)}"
         )
-        self.canvas.plot_waveform(self.samples, self.sample_rate, self.windows, threshold_rms=threshold_rms)
+        self.canvas.plot_waveform(
+            self.samples,
+            self.sample_rate,
+            self.windows,
+            threshold_rms=threshold_rms,
+            selected_idx=self.selected_idx,
+        )
 
     def _write_clip(self, clip_data: np.ndarray, out_path: str, ext: str):
         ext_clean = ext.lstrip(".").lower()
@@ -424,8 +534,6 @@ class AudioClipperWindow(QMainWindow):
             sf.write(out_path, clip_data, self.sample_rate)
             return
 
-        # For mp3/m4a/aac, write via temporary wav + ffmpeg
-        import tempfile
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
             tmp_wav = tmp.name
         try:
