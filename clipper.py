@@ -1,16 +1,16 @@
-import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 
 import matplotlib
+
 matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 import numpy as np
-from PySide6.QtCore import QBuffer, QIODevice, Qt, QUrl
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -179,7 +179,12 @@ class WaveformCanvas(FigureCanvasQTAgg):
 
         if threshold_rms > 0:
             self.ax.axhline(
-                threshold_rms, color="#f59f00", linestyle="--", linewidth=1.0, alpha=0.8, label="Threshold"
+                threshold_rms,
+                color="#f59f00",
+                linestyle="--",
+                linewidth=1.0,
+                alpha=0.8,
+                label="Threshold",
             )
             self.ax.axhline(-threshold_rms, color="#f59f00", linestyle="--", linewidth=1.0, alpha=0.8)
 
@@ -253,13 +258,8 @@ class AudioClipperWindow(QMainWindow):
         self.windows: list[tuple[int, int]] = []
         self.selected_idx: int | None = None
 
-        # Audio playback setup
-        self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
-        self.player.setAudioOutput(self.audio_output)
-        self.audio_output.setVolume(1.0)
-        self._wav_buffer: QBuffer | None = None
-        self._wav_bytes: io.BytesIO | None = None
+        self._play_proc: subprocess.Popen | None = None
+        self._tmp_play_wav: str | None = None
 
         self._build_ui()
 
@@ -369,6 +369,18 @@ class AudioClipperWindow(QMainWindow):
 
         main_layout.addLayout(controls_layout)
 
+    @staticmethod
+    def _pick_player_cmd(wav_path: str) -> list[str] | None:
+        candidates = [
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", wav_path],
+            ["paplay", wav_path],
+            ["aplay", "-q", wav_path],
+        ]
+        for cmd in candidates:
+            if shutil.which(cmd[0]) is not None:
+                return cmd
+        return None
+
     def _on_list_item_clicked(self, item):
         idx = self.win_list.row(item)
         if 0 <= idx < len(self.windows):
@@ -378,6 +390,7 @@ class AudioClipperWindow(QMainWindow):
         if self.samples is None or self.sample_rate <= 0 or not (0 <= idx < len(self.windows)):
             return
 
+        self.stop_playback()
         self.selected_idx = idx
         self.win_list.blockSignals(True)
         self.win_list.setCurrentRow(idx)
@@ -388,19 +401,22 @@ class AudioClipperWindow(QMainWindow):
         if clip_data.size == 0:
             return
 
-        # Encode clip slice into an in-memory WAV buffer for QMediaPlayer
-        self.stop_playback()
-        wav_io = io.BytesIO()
-        sf.write(wav_io, clip_data, self.sample_rate, format="WAV")
-        wav_io.seek(0)
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+        sf.write(tmp_path, clip_data, self.sample_rate)
+        self._tmp_play_wav = tmp_path
 
-        self._wav_bytes = wav_io
-        self._wav_buffer = QBuffer(self)
-        self._wav_buffer.setData(wav_io.read())
-        self._wav_buffer.open(QIODevice.ReadOnly)
+        cmd = self._pick_player_cmd(tmp_path)
+        if cmd is None:
+            QMessageBox.warning(
+                self,
+                "No Audio Player Found",
+                "Install ffmpeg (for ffplay) or PulseAudio/ALSA utilities (paplay/aplay) to preview clips.",
+            )
+            return
 
-        self.player.setSourceDevice(self._wav_buffer, QUrl())
-        self.player.play()
+        self._play_proc = subprocess.Popen(cmd)
         self.btn_stop_play.setEnabled(True)
 
         t_start = s_idx / self.sample_rate
@@ -409,7 +425,6 @@ class AudioClipperWindow(QMainWindow):
             f"Playing Window #{idx + 1} ({t_start:.2f}s - {t_stop:.2f}s)  |  Windows: {len(self.windows)}"
         )
 
-        # Redraw highlight on waveform
         _, _, threshold_rms = detect_voice_windows(
             samples=self.samples,
             sample_rate=self.sample_rate,
@@ -426,9 +441,20 @@ class AudioClipperWindow(QMainWindow):
         )
 
     def stop_playback(self):
-        self.player.stop()
-        if self._wav_buffer is not None and self._wav_buffer.isOpen():
-            self._wav_buffer.close()
+        if self._play_proc is not None and self._play_proc.poll() is None:
+            self._play_proc.terminate()
+            try:
+                self._play_proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                self._play_proc.kill()
+        self._play_proc = None
+
+        if self._tmp_play_wav and os.path.exists(self._tmp_play_wav):
+            try:
+                os.remove(self._tmp_play_wav)
+            except OSError:
+                pass
+        self._tmp_play_wav = None
         self.btn_stop_play.setEnabled(False)
 
     def on_dial_changed(self, val: int):
@@ -580,6 +606,10 @@ class AudioClipperWindow(QMainWindow):
             "Export Complete",
             f"Saved {len(saved_files)} clip window(s) to:\n{out_dir}",
         )
+
+    def closeEvent(self, event):
+        self.stop_playback()
+        super().closeEvent(event)
 
 
 def main():
